@@ -1,0 +1,13 @@
+[package]
+name = "blf-can-sender"
+version = "0.1.0"
+edition = "2021"
+description = "BLF CAN Replay GUI Application - Send CAN messages from BLF files via Vector XL or Virtual interface"
+
+[dependencies]
+eframe = "0.31"
+libloading = "0.8"
+notify-rust = "4"
+rfd = "0.15"
+anyhow = "1"
+ablf = "0.2"

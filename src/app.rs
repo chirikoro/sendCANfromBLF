@@ -356,12 +356,20 @@ impl eframe::App for App {
                 }
 
                 if let Some(ref info) = self.blf_info {
+                    let fd_label = if info.has_fd { " (CAN FD)" } else { "" };
                     ui.label(format!(
-                        "Info: {} channels, {} messages, {:.1}s",
+                        "Info: {} channels, {} messages, {:.1}s{}",
                         info.channels.len(),
                         info.total_messages,
-                        info.duration_secs
+                        info.duration_secs,
+                        fd_label,
                     ));
+                    if info.has_fd {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Note: CAN FD data will be truncated to 8 bytes (classic CAN transmit)",
+                        );
+                    }
                 }
 
                 if let Some(ref err) = self.load_error {

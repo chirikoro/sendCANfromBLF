@@ -10,17 +10,15 @@ pub type XLaccess = u64;
 
 pub const XL_SUCCESS: XLstatus = 0;
 pub const XL_BUS_TYPE_CAN: c_uint = 0x00000001;
-pub const XL_INTERFACE_VERSION: c_uint = 3; // XL_INTERFACE_VERSION_V3
+pub const XL_INTERFACE_VERSION_V3: c_uint = 3;
+pub const XL_INTERFACE_VERSION_V4: c_uint = 4;
 pub const XL_ACTIVATE_RESET_CLOCK: c_uint = 8;
 
-pub const XL_CAN_MSG_FLAG_TX_REQUEST: c_uint = 0;
+// --- Classic CAN constants and structures ---
 
-// XL event tag for CAN transmit
 pub const XL_TRANSMIT_MSG: u8 = 0x0A;
-
 pub const XL_MAX_MSG_LEN: usize = 8;
 
-// Simplified XLevent structure for transmit
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct XLcanMsg {
@@ -56,8 +54,76 @@ impl Default for XLevent {
     }
 }
 
-// XL driver config structures
-pub const XL_MAX_APPNAME: usize = 32;
+// --- CAN FD constants and structures ---
+
+pub const XL_CAN_EV_TAG_TX_MSG: u16 = 0x0440;
+pub const XL_CAN_MAX_DATA_LEN: usize = 64;
+pub const XL_CAN_TXMSG_FLAG_EDL: u32 = 0x0001; // FD frame (Extended Data Length)
+pub const XL_CAN_TXMSG_FLAG_BRS: u32 = 0x0002; // Bitrate Switch
+
+/// CAN FD transmit message payload
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XLcanFdTxMsg {
+    pub can_id: u32,
+    pub msg_flags: u32,
+    pub dlc: u8,
+    pub reserved1: [u8; 7],
+    pub data: [u8; XL_CAN_MAX_DATA_LEN],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union XLcanFdTagData {
+    pub can_fd_tx_msg: XLcanFdTxMsg,
+    pub raw: [u8; 80],
+}
+
+/// CAN FD event for xlCanFdTransmit
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XLcanFdEvent {
+    pub tag: u16,
+    pub trans_id: u16,
+    pub channel_index: u8,
+    pub reserved: [u8; 3],
+    pub tag_data: XLcanFdTagData,
+}
+
+impl Default for XLcanFdEvent {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// CAN FD configuration for xlCanFdSetConfiguration
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XLcanFdConf {
+    pub arbitration_bitrate: u32,
+    pub sjw_abr: u32,
+    pub tseg1_abr: u32,
+    pub tseg2_abr: u32,
+    pub data_bitrate: u32,
+    pub sjw_dbr: u32,
+    pub tseg1_dbr: u32,
+    pub tseg2_dbr: u32,
+    pub reserved: u32,
+}
+
+impl Default for XLcanFdConf {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// FD-specific port configuration
+pub struct FdConfig {
+    pub data_bitrate: u32,
+}
+
+// --- XL driver config structures ---
+
 pub const XL_CONFIG_MAX_CHANNELS: usize = 64;
 
 #[repr(C)]
@@ -107,7 +173,8 @@ pub struct XLdriverConfig {
     pub channel: [XLchannelConfig; XL_CONFIG_MAX_CHANNELS],
 }
 
-// Function pointer types
+// --- Function pointer types ---
+
 type FnXlOpenDriver = unsafe extern "C" fn() -> XLstatus;
 type FnXlCloseDriver = unsafe extern "C" fn() -> XLstatus;
 type FnXlGetDriverConfig = unsafe extern "C" fn(config: *mut XLdriverConfig) -> XLstatus;
@@ -131,6 +198,14 @@ type FnXlCanTransmit =
     unsafe extern "C" fn(port: XLportHandle, access: XLaccess, count: *mut c_uint, events: *mut c_void) -> XLstatus;
 type FnXlGetErrorString = unsafe extern "C" fn(err: XLstatus) -> *const c_char;
 
+// CAN FD function pointer types
+type FnXlCanFdSetConfiguration =
+    unsafe extern "C" fn(port: XLportHandle, access: XLaccess, conf: *mut XLcanFdConf) -> XLstatus;
+type FnXlCanFdTransmit =
+    unsafe extern "C" fn(port: XLportHandle, access: XLaccess, count: *mut c_uint, events: *mut c_void) -> XLstatus;
+
+// --- VectorXlApi ---
+
 pub struct VectorXlApi {
     _lib: Arc<Library>,
     xl_open_driver: FnXlOpenDriver,
@@ -143,6 +218,9 @@ pub struct VectorXlApi {
     xl_can_set_channel_bitrate: FnXlCanSetChannelBitrate,
     xl_can_transmit: FnXlCanTransmit,
     xl_get_error_string: FnXlGetErrorString,
+    // Optional CAN FD functions (may not be available in older drivers)
+    xl_can_fd_set_configuration: Option<FnXlCanFdSetConfiguration>,
+    xl_can_fd_transmit: Option<FnXlCanFdTransmit>,
 }
 
 impl VectorXlApi {
@@ -156,7 +234,7 @@ impl VectorXlApi {
         let lib = unsafe { Library::new(lib_name) }
             .map_err(|e| anyhow!("Failed to load Vector XL library '{}': {}", lib_name, e))?;
 
-        // Load function pointers in a block so Symbol borrows are dropped before moving lib
+        // Load required function pointers
         let (f_open_driver, f_close_driver, f_get_driver_config, f_open_port, f_close_port,
              f_activate_channel, f_deactivate_channel, f_can_set_channel_bitrate,
              f_can_transmit, f_get_error_string) = unsafe {
@@ -173,6 +251,15 @@ impl VectorXlApi {
             (f1, f2, f3, f4, f5, f6, f7, f8, f9, f10)
         };
 
+        // Load optional CAN FD function pointers
+        let (f_can_fd_set_conf, f_can_fd_transmit) = unsafe {
+            let fd_conf: Option<FnXlCanFdSetConfiguration> =
+                lib.get(b"xlCanFdSetConfiguration\0").ok().map(|s| *s);
+            let fd_tx: Option<FnXlCanFdTransmit> =
+                lib.get(b"xlCanFdTransmit\0").ok().map(|s| *s);
+            (fd_conf, fd_tx)
+        };
+
         unsafe {
             let api = VectorXlApi {
                 _lib: Arc::new(lib),
@@ -186,9 +273,10 @@ impl VectorXlApi {
                 xl_can_set_channel_bitrate: f_can_set_channel_bitrate,
                 xl_can_transmit: f_can_transmit,
                 xl_get_error_string: f_get_error_string,
+                xl_can_fd_set_configuration: f_can_fd_set_conf,
+                xl_can_fd_transmit: f_can_fd_transmit,
             };
 
-            // Open the driver
             let status = (api.xl_open_driver)();
             if status != XL_SUCCESS {
                 return Err(anyhow!("xlOpenDriver failed: {}", api.error_string(status)));
@@ -196,6 +284,10 @@ impl VectorXlApi {
 
             Ok(api)
         }
+    }
+
+    pub fn has_fd_support(&self) -> bool {
+        self.xl_can_fd_set_configuration.is_some() && self.xl_can_fd_transmit.is_some()
     }
 
     pub fn error_string(&self, status: XLstatus) -> String {
@@ -243,15 +335,24 @@ impl VectorXlApi {
         Ok(channels)
     }
 
+    /// Open a CAN port. When `fd_config` is `Some(...)`, opens in CAN FD mode (V4).
     pub fn open_port(
         &self,
         app_name: &str,
         access_mask: XLaccess,
         bitrate: u32,
+        fd_config: Option<&FdConfig>,
     ) -> Result<XlPort<'_>> {
         let app_name_c = CString::new(app_name)?;
         let mut port_handle: XLportHandle = -1;
         let mut permission_mask: XLaccess = access_mask;
+        let use_fd = fd_config.is_some();
+
+        let interface_version = if use_fd {
+            XL_INTERFACE_VERSION_V4
+        } else {
+            XL_INTERFACE_VERSION_V3
+        };
 
         unsafe {
             let status = (self.xl_open_port)(
@@ -259,24 +360,49 @@ impl VectorXlApi {
                 app_name_c.as_ptr(),
                 access_mask,
                 &mut permission_mask,
-                256, // rx queue size
-                XL_INTERFACE_VERSION,
+                256,
+                interface_version,
                 XL_BUS_TYPE_CAN,
             );
             if status != XL_SUCCESS {
                 return Err(anyhow!("xlOpenPort failed: {}", self.error_string(status)));
             }
 
-            // Set bitrate if we have permission
             if permission_mask != 0 {
-                let status =
-                    (self.xl_can_set_channel_bitrate)(port_handle, access_mask, bitrate as c_uint);
-                if status != XL_SUCCESS {
-                    let _ = (self.xl_close_port)(port_handle);
-                    return Err(anyhow!(
-                        "xlCanSetChannelBitrate failed: {}",
-                        self.error_string(status)
-                    ));
+                if let Some(fd_conf) = fd_config {
+                    // CAN FD mode: configure FD parameters
+                    let fd_set_conf = self.xl_can_fd_set_configuration.ok_or_else(|| {
+                        let _ = (self.xl_close_port)(port_handle);
+                        anyhow!("CAN FD not supported by this Vector XL driver version")
+                    })?;
+
+                    let mut conf = XLcanFdConf {
+                        arbitration_bitrate: bitrate,
+                        data_bitrate: fd_conf.data_bitrate,
+                        ..Default::default()
+                    };
+                    let status = fd_set_conf(port_handle, access_mask, &mut conf);
+                    if status != XL_SUCCESS {
+                        let _ = (self.xl_close_port)(port_handle);
+                        return Err(anyhow!(
+                            "xlCanFdSetConfiguration failed: {}",
+                            self.error_string(status)
+                        ));
+                    }
+                } else {
+                    // Classic CAN mode: set bitrate
+                    let status = (self.xl_can_set_channel_bitrate)(
+                        port_handle,
+                        access_mask,
+                        bitrate as c_uint,
+                    );
+                    if status != XL_SUCCESS {
+                        let _ = (self.xl_close_port)(port_handle);
+                        return Err(anyhow!(
+                            "xlCanSetChannelBitrate failed: {}",
+                            self.error_string(status)
+                        ));
+                    }
                 }
             }
 
@@ -301,6 +427,7 @@ impl VectorXlApi {
             port_handle,
             access_mask,
             is_open: true,
+            is_fd: use_fd,
         })
     }
 }
@@ -333,14 +460,18 @@ impl std::fmt::Display for HwChannelInfo {
     }
 }
 
+// --- XlPort ---
+
 pub struct XlPort<'a> {
     api: &'a VectorXlApi,
     port_handle: XLportHandle,
     access_mask: XLaccess,
     is_open: bool,
+    is_fd: bool,
 }
 
 impl<'a> XlPort<'a> {
+    /// Transmit a classic CAN frame via xlCanTransmit.
     pub fn transmit(&self, id: u32, data: &[u8], is_extended: bool) -> Result<()> {
         if !self.is_open {
             return Err(anyhow!("Port is not open"));
@@ -383,6 +514,63 @@ impl<'a> XlPort<'a> {
         Ok(())
     }
 
+    /// Transmit a CAN FD frame via xlCanFdTransmit.
+    pub fn transmit_fd(&self, id: u32, data: &[u8], is_extended: bool, is_brs: bool) -> Result<()> {
+        if !self.is_open {
+            return Err(anyhow!("Port is not open"));
+        }
+        if !self.is_fd {
+            return Err(anyhow!("Port not opened in CAN FD mode"));
+        }
+
+        let fd_transmit = self.api.xl_can_fd_transmit.ok_or_else(|| {
+            anyhow!("xlCanFdTransmit not available")
+        })?;
+
+        let mut event = XLcanFdEvent::default();
+        event.tag = XL_CAN_EV_TAG_TX_MSG;
+
+        let can_id = if is_extended { id | 0x80000000 } else { id };
+        let mut msg_flags = XL_CAN_TXMSG_FLAG_EDL; // mark as FD frame
+        if is_brs {
+            msg_flags |= XL_CAN_TXMSG_FLAG_BRS;
+        }
+
+        let dlc = data_len_to_dlc(data.len());
+
+        unsafe {
+            event.tag_data.can_fd_tx_msg = XLcanFdTxMsg {
+                can_id,
+                msg_flags,
+                dlc,
+                reserved1: [0; 7],
+                data: {
+                    let mut d = [0u8; XL_CAN_MAX_DATA_LEN];
+                    let len = data.len().min(XL_CAN_MAX_DATA_LEN);
+                    d[..len].copy_from_slice(&data[..len]);
+                    d
+                },
+            };
+
+            let mut msg_count: c_uint = 1;
+            let status = fd_transmit(
+                self.port_handle,
+                self.access_mask,
+                &mut msg_count,
+                &mut event as *mut XLcanFdEvent as *mut c_void,
+            );
+
+            if status != XL_SUCCESS {
+                return Err(anyhow!(
+                    "xlCanFdTransmit failed: {}",
+                    self.api.error_string(status)
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn close(&mut self) -> Result<()> {
         if self.is_open {
             unsafe {
@@ -404,5 +592,19 @@ impl<'a> XlPort<'a> {
 impl<'a> Drop for XlPort<'a> {
     fn drop(&mut self) {
         let _ = self.close();
+    }
+}
+
+/// Convert data length to CAN FD DLC code.
+fn data_len_to_dlc(len: usize) -> u8 {
+    match len {
+        0..=8 => len as u8,
+        9..=12 => 9,
+        13..=16 => 10,
+        17..=20 => 11,
+        21..=24 => 12,
+        25..=32 => 13,
+        33..=48 => 14,
+        _ => 15,
     }
 }

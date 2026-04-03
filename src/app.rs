@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use crate::blf_reader::{self, BlfInfo};
 use crate::can_interface::{InterfaceType, VectorXlCanInterface, VirtualCanInterface};
 use crate::replay::{ReplayEngine, ReplayStatus};
-use crate::vector_xl::VectorXlApi;
+use crate::vector_xl::{FdConfig, VectorXlApi};
 
 const BITRATE_OPTIONS: &[u32] = &[125_000, 250_000, 500_000, 1_000_000];
+const DATA_BITRATE_OPTIONS: &[u32] = &[1_000_000, 2_000_000, 4_000_000, 5_000_000, 8_000_000];
 
 #[derive(Clone)]
 struct ChannelConfig {
@@ -15,7 +16,9 @@ struct ChannelConfig {
     enabled: bool,
     interface_type: InterfaceType,
     hw_channel_index: u32,
-    bitrate_index: usize, // index into BITRATE_OPTIONS
+    bitrate_index: usize,       // index into BITRATE_OPTIONS
+    use_fd: bool,               // CAN FD mode
+    data_bitrate_index: usize,  // index into DATA_BITRATE_OPTIONS
 }
 
 enum AppState {
@@ -119,6 +122,8 @@ impl App {
             info.duration_secs
         ));
 
+        let has_fd = info.has_fd;
+
         // Create channel configs
         self.channel_configs = info
             .channels
@@ -134,7 +139,9 @@ impl App {
                     InterfaceType::Virtual
                 },
                 hw_channel_index: i.min(1) as u32,
-                bitrate_index: 2, // 500000 default
+                bitrate_index: 2,           // 500000 default
+                use_fd: has_fd,             // auto-enable FD if BLF contains FD messages
+                data_bitrate_index: 1,      // 2000000 default
             })
             .collect();
 
@@ -183,15 +190,35 @@ impl App {
                 InterfaceType::VectorXL => {
                     if let Some(ref api) = self.vector_api {
                         let bitrate = BITRATE_OPTIONS[config.bitrate_index];
+                        let fd_config = if config.use_fd {
+                            Some(FdConfig {
+                                data_bitrate: DATA_BITRATE_OPTIONS[config.data_bitrate_index],
+                            })
+                        } else {
+                            None
+                        };
                         match unsafe {
-                            VectorXlCanInterface::open(api, config.hw_channel_index, bitrate)
+                            VectorXlCanInterface::open(
+                                api,
+                                config.hw_channel_index,
+                                bitrate,
+                                fd_config.as_ref(),
+                            )
                         } {
                             Ok(iface) => {
                                 interfaces.push(Box::new(iface));
                                 channel_map.insert(config.blf_channel, iface_idx);
+                                let fd_label = if config.use_fd {
+                                    format!(
+                                        ", FD data: {}",
+                                        DATA_BITRATE_OPTIONS[config.data_bitrate_index]
+                                    )
+                                } else {
+                                    String::new()
+                                };
                                 log_msgs.push(format!(
-                                    "Ch{} -> Vector XL Ch{} (bitrate: {})",
-                                    config.blf_channel, config.hw_channel_index, bitrate
+                                    "Ch{} -> Vector XL Ch{} (bitrate: {}{})",
+                                    config.blf_channel, config.hw_channel_index, bitrate, fd_label
                                 ));
                             }
                             Err(e) => {
@@ -365,10 +392,21 @@ impl eframe::App for App {
                         fd_label,
                     ));
                     if info.has_fd {
-                        ui.colored_label(
-                            egui::Color32::YELLOW,
-                            "Note: CAN FD data will be truncated to 8 bytes (classic CAN transmit)",
-                        );
+                        let fd_support = self
+                            .vector_api
+                            .as_ref()
+                            .map_or(false, |api| api.has_fd_support());
+                        if fd_support {
+                            ui.colored_label(
+                                egui::Color32::GREEN,
+                                "CAN FD supported by Vector XL driver",
+                            );
+                        } else if self.vector_api.is_some() {
+                            ui.colored_label(
+                                egui::Color32::YELLOW,
+                                "CAN FD not supported by this Vector XL driver version",
+                            );
+                        }
                     }
                 }
 
@@ -502,6 +540,56 @@ impl eframe::App for App {
                                             }
                                         });
                                 });
+
+                                // CAN FD settings
+                                let blf_has_fd = self.blf_info.as_ref().map_or(false, |info| info.has_fd);
+                                if blf_has_fd {
+                                    ui.horizontal(|ui| {
+                                        let mut use_fd = self.channel_configs[i].use_fd;
+                                        if ui
+                                            .add_enabled(
+                                                !is_playing,
+                                                egui::Checkbox::new(&mut use_fd, "CAN FD"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.channel_configs[i].use_fd = use_fd;
+                                        }
+
+                                        if self.channel_configs[i].use_fd {
+                                            ui.label("Data Bitrate:");
+                                            let current_dbr_idx =
+                                                self.channel_configs[i].data_bitrate_index;
+                                            let display = format!(
+                                                "{}",
+                                                DATA_BITRATE_OPTIONS[current_dbr_idx]
+                                            );
+                                            egui::ComboBox::from_id_salt(format!(
+                                                "data_bitrate_{}",
+                                                i
+                                            ))
+                                            .selected_text(&display)
+                                            .show_ui(ui, |ui| {
+                                                for (idx, &br) in
+                                                    DATA_BITRATE_OPTIONS.iter().enumerate()
+                                                {
+                                                    ui.add_enabled(
+                                                        !is_playing,
+                                                        egui::SelectableLabel::new(
+                                                            current_dbr_idx == idx,
+                                                            format!("{}", br),
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                    .then(|| {
+                                                        self.channel_configs[i]
+                                                            .data_bitrate_index = idx;
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
                             });
                         }
                     }

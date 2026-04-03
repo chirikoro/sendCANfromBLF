@@ -21,6 +21,7 @@ pub struct CanMessage {
     pub dlc: u8,
     pub is_extended: bool,
     pub is_fd: bool,
+    pub is_brs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +148,7 @@ fn parse_classic_can(data: &[u8]) -> Option<CanMessage> {
         dlc,
         is_extended: is_ext,
         is_fd: false,
+        is_brs: false,
     })
 }
 
@@ -163,8 +165,10 @@ fn parse_can_fd(data: &[u8]) -> Option<CanMessage> {
     let channel = rd_u16(p, 0);
     let dlc = p[3];
     let raw_id = rd_u32(p, 4);
+    let fd_flags = p[13]; // bit 0: EDL, bit 1: BRS, bit 2: ESI
     let valid_bytes = p[14] as usize;
     let is_ext = (raw_id & CAN_ID_EXT_FLAG) != 0;
+    let is_brs = (fd_flags & 0x02) != 0;
     let arb_id = raw_id & 0x1FFFFFFF;
     let data_start = 20; // 2+1+1+4+4+1+1+1+5
     let data_end = (data_start + valid_bytes).min(p.len());
@@ -181,6 +185,7 @@ fn parse_can_fd(data: &[u8]) -> Option<CanMessage> {
         dlc,
         is_extended: is_ext,
         is_fd: true,
+        is_brs,
     })
 }
 
@@ -200,7 +205,9 @@ fn parse_can_fd_64(data: &[u8]) -> Option<CanMessage> {
     let dlc = p[1];
     let valid_len = p[2] as usize;
     let raw_id = rd_u32(p, 4);
+    let flags = rd_u32(p, 12); // bit 12: FD, bit 13: BRS, bit 14: ESI
     let is_ext = (raw_id & CAN_ID_EXT_FLAG) != 0;
+    let is_brs = (flags & 0x2000) != 0;
     let arb_id = raw_id & 0x1FFFFFFF;
     let data_start = 40;
     let data_end = (data_start + valid_len).min(p.len());
@@ -217,6 +224,7 @@ fn parse_can_fd_64(data: &[u8]) -> Option<CanMessage> {
         dlc,
         is_extended: is_ext,
         is_fd: true,
+        is_brs,
     })
 }
 

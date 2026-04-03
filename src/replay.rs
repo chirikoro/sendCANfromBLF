@@ -220,7 +220,7 @@ fn replay_worker(
             if let Some(&iface_idx) = channel_map.get(&msg.channel) {
                 if iface_idx < interfaces.len() {
                     if let Err(e) =
-                        interfaces[iface_idx].send(msg.arbitration_id, &msg.data, msg.is_extended)
+                        interfaces[iface_idx].send(msg.arbitration_id, &msg.data, msg.is_extended, msg.is_fd, msg.is_brs)
                     {
                         let _ = status_tx.send(ReplayStatus::Error(format!(
                             "Send error on ch{}: {}",

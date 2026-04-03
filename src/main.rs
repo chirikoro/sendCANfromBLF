@@ -1,4 +1,5 @@
 #![allow(non_snake_case, dead_code)]
+#![windows_subsystem = "windows"]
 
 mod app;
 mod blf_reader;
